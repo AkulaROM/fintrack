@@ -166,9 +166,33 @@ function parseStatementDate(v){
     let d=XLSX.SSF.parse_date_code(v); if(d?.y&&d?.m&&d?.d) return `${d.y}-${String(d.m).padStart(2,'0')}-${String(d.d).padStart(2,'0')}`;
   }
   let s=String(v??'').trim(); if(!s)return '';
+  // HDFC statements commonly use DD,MM,YYYY (for example 01,11,2026).
+  let m=s.match(/^(\d{1,2})[,\/\-](\d{1,2})[,\/\-](\d{2,4})$/);
+  if(m){let day=+m[1],mon=+m[2],yr=+m[3];if(yr<100)yr+=2000;return `${yr}-${String(mon).padStart(2,'0')}-${String(day).padStart(2,'0')}`}
   let d=new Date(s); if(!isNaN(d)) return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  let m=s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/); if(m){let day=+m[1],mon=+m[2],yr=+m[3];if(yr<100)yr+=2000;return `${yr}-${String(mon).padStart(2,'0')}-${String(day).padStart(2,'0')}`}
   return '';
+}
+function findStatementHeader(sheet){
+  let matrix=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:true});
+  let aliases={
+    date:/^(transaction\s*date|value\s*date|date)$/i,
+    desc:/transaction\s*remarks?|narration|description|merchant|details|particulars?|transaction\s*details/i,
+    debit:/withdrawal\s*amount|debit\s*amount|debit|dr\b/i,
+    credit:/deposit\s*amount|credit\s*amount|credit|cr\b/i,
+    amount:/^amount$|transaction\s*amount|value/i
+  };
+  for(let i=0;i<matrix.length;i++){
+    let row=matrix[i].map(x=>String(x??'').trim());
+    let dateIdx=row.findIndex(x=>aliases.date.test(x));
+    let descIdx=row.findIndex(x=>aliases.desc.test(x));
+    if(dateIdx>=0&&descIdx>=0){
+      let debitIdx=row.findIndex(x=>aliases.debit.test(x));
+      let creditIdx=row.findIndex(x=>aliases.credit.test(x));
+      let amountIdx=row.findIndex(x=>aliases.amount.test(x));
+      return {matrix,headerIndex:i,headers:row,dateIdx,descIdx,debitIdx,creditIdx,amountIdx};
+    }
+  }
+  return null;
 }
 function textSimilarity(a,b){
   let A=new Set(merchantKey(a).split(' ').filter(Boolean)), B=new Set(merchantKey(b).split(' ').filter(Boolean));
@@ -229,37 +253,58 @@ async function importStatement(){
   let accountId=document.getElementById('importAccount')?.value;
   try{
     let data=await f.arrayBuffer();
-    let wb=f.name.toLowerCase().endsWith('.csv')?XLSX.read(new Uint8Array(data),{type:'array'}):XLSX.read(data,{type:'array'});
+    let wb=XLSX.read(new Uint8Array(data),{type:'array',cellDates:false});
     let sheet=wb.Sheets[wb.SheetNames[0]];
-    let rows=XLSX.utils.sheet_to_json(sheet,{defval:'',raw:true});
-    if(!rows.length)return alert('No transactions found in the first sheet.');
-    let headers=Object.keys(rows[0]);
-    let dateKey=headers.find(h=>/date|value date|transaction date/i.test(h));
-    let descKey=headers.find(h=>/description|narration|merchant|details|particular|remarks|transaction details/i.test(h));
-    let debitKey=headers.find(h=>/debit|withdraw|withdrawal|dr\b|debit amount/i.test(h));
-    let creditKey=headers.find(h=>/credit|deposit|cr\b|credit amount/i.test(h));
-    let amountKey=headers.find(h=>/^amount$|transaction amount|value/i.test(h));
-    if(!dateKey||!descKey)return alert('I could not identify the Date and Description/Narration columns. Rename them clearly and try again.');
-    if(!debitKey&&!creditKey&&!amountKey)return alert('I could not identify an Amount column or Debit/Credit columns.');
+    let found=findStatementHeader(sheet);
+    if(!found)return alert('I could not identify the statement header row. I need a Date/Transaction Date and a Description/Narration/Transaction Remarks column.');
+    let {matrix,headerIndex,headers,dateIdx,descIdx,debitIdx,creditIdx,amountIdx}=found;
+    if(debitIdx<0&&creditIdx<0&&amountIdx<0)return alert('I could not identify an Amount column or Debit/Credit columns.');
+
+    // Read rows below the detected header. Some bank exports wrap long remarks
+    // onto the following line; those continuation lines are appended to the
+    // previous transaction description instead of becoming separate transactions.
+    let rawRows=[];
+    for(let i=headerIndex+1;i<matrix.length;i++){
+      let row=matrix[i]||[];
+      let nonEmpty=row.some(v=>String(v??'').trim()!=='');
+      if(!nonEmpty)continue;
+      let date=parseStatementDate(row[dateIdx]);
+      let hasTxnNo=row.some(v=>/^\d+$/.test(String(v??'').trim()));
+      let amountVals=[debitIdx,creditIdx,amountIdx].filter(j=>j>=0).map(j=>row[j]);
+      let hasAmount=amountVals.some(v=>parseAmount(v)>0);
+      if(date && (hasAmount || hasTxnNo)){
+        rawRows.push({rowIndex:i,row});
+      }else if(rawRows.length && descIdx>=0){
+        let extra=String(row[descIdx]??'').trim();
+        if(extra){
+          rawRows[rawRows.length-1].row[descIdx]=String(rawRows[rawRows.length-1].row[descIdx]??'').trim()+' '+extra;
+        }
+      }
+    }
+
+    if(!rawRows.length)return alert('No transaction rows were found below the statement header.');
     let existing=db.transactions||[];
     let out=[];
-    rows.forEach((r,idx)=>{
-      let debit=debitKey?parseAmount(r[debitKey]):0, credit=creditKey?parseAmount(r[creditKey]):0;
-      let amount=debit||credit||parseAmount(amountKey?r[amountKey]:''); if(!amount)return;
-      let date=parseStatementDate(r[dateKey]); if(!date)return;
-      let description=String(r[descKey]??'').trim(); if(!description)return;
+    rawRows.forEach(item=>{
+      let r=item.row;
+      let debit=debitIdx>=0?parseAmount(r[debitIdx]):0;
+      let credit=creditIdx>=0?parseAmount(r[creditIdx]):0;
+      let amount=debit||credit||parseAmount(amountIdx>=0?r[amountIdx]:''); if(!amount)return;
+      let date=parseStatementDate(r[dateIdx]); if(!date)return;
+      let description=String(r[descIdx]??'').trim(); if(!description)return;
       let type=credit&&!debit?'income':'expense';
       let rule=findMerchantRule(description);
       let categoryId=rule?.categoryId || db.categories.find(c=>c.type===type)?.id;
       let exact=existing.find(x=>x.accountId===accountId && x.date===date && Math.abs(Number(x.amount)-amount)<0.01 && x.type===type && textSimilarity(x.merchant||x.description,description)>=0.85);
       let amountDate=existing.find(x=>x.accountId===accountId && x.date===date && Math.abs(Number(x.amount)-amount)<0.01 && x.type===type);
       let status=exact?'already':amountDate?'possible':'new';
-      out.push({rowIndex:idx,date,amount,description,type,categoryId,status,matchReason:exact?'Date + amount + merchant match':amountDate?'Date + amount match':'',sourceLabel:debit?'Debit':credit?'Credit':'Amount'});
+      out.push({rowIndex:item.rowIndex,date,amount,description,type,categoryId,status,matchReason:exact?'Date + amount + merchant match':amountDate?'Date + amount match':'',sourceLabel:debit?'Debit':credit?'Credit':'Amount'});
     });
-    pendingImport={accountId,rows:out,headers};
+    pendingImport={accountId,rows:out,headers:headers.filter(Boolean)};
     renderImportReview();
-  }catch(e){console.error(e);alert('I could not read this statement. Please check that it is a valid XLSX or CSV file.');}
+  }catch(e){console.error(e);alert('I could not read this statement. Please check that it is a valid Excel or CSV file.');}
 }
+
 function commitImport(){
   if(!pendingImport)return;
   let cards=[...document.querySelectorAll('#importResult .import-row')];
