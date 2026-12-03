@@ -75,7 +75,6 @@ function renderAccounts(){
     let bal=accountBalance(a);let display=a.type==='Credit Card'?cardOutstanding(a):bal;
     return `<div class="account-row" role="button" tabindex="0" onclick="openAccountDetails('${a.id}')" onkeydown="if(event.key==='Enter')openAccountDetails('${a.id}')"><div><div class="account-name">${escapeHtml(a.name)}</div><div class="account-type">${escapeHtml(a.type)}${a.type==='Credit Card'&&a.limit?' · Limit '+money(a.limit):''}</div></div><div class="account-balance ${a.type==='Credit Card'?'red':''}">${money(display)}</div></div>`
   }).join('');
-  document.getElementById('importAccount').innerHTML=db.accounts.map(a=>`<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')
 }
 function showScreen(id){document.querySelectorAll('.screen').forEach(s=>s.classList.toggle('active',s.id===id));document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n.dataset.screen===id));window.scrollTo(0,0)}
 document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>showScreen(n.dataset.screen));document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{document.querySelectorAll('.chip').forEach(x=>x.classList.remove('active'));c.classList.add('active');filter=c.dataset.filter;renderTransactions()});
