@@ -24,15 +24,38 @@ function accountBalance(a){
 function cardOutstanding(a){return Math.max(0,accountBalance(a)*-1)}
 function availableLimit(a){return Math.max(0,(Number(a.limit)||0)-cardOutstanding(a))}
 function render(){renderDashboard();renderTransactions();renderAccounts()}
+function localMonthKey(d=new Date()){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`}
+function monthLabel(key){let [y,m]=key.split('-').map(Number);return new Date(y,m-1,1).toLocaleDateString('en-IN',{month:'short',year:'numeric'})}
+function monthTx(key){return db.transactions.filter(x=>String(x.date||'').startsWith(key))}
 function renderDashboard(){
-  let m=new Date().toISOString().slice(0,7);
-  let tx=db.transactions.filter(x=>x.date.startsWith(m));
-  let inc=tx.filter(x=>x.type==='income').reduce((a,x)=>a+x.amount,0), exp=tx.filter(x=>x.type==='expense').reduce((a,x)=>a+x.amount,0);
-  document.getElementById('income').textContent=money(inc);document.getElementById('expenses').textContent=money(exp);document.getElementById('net').textContent=money(inc-exp);
-  let cats=db.categories.filter(c=>c.type==='expense').map(c=>({...c,total:tx.filter(x=>x.type==='expense'&&x.categoryId===c.id).reduce((a,x)=>a+x.amount,0)})).filter(c=>c.total).sort((a,b)=>b.total-a.total);
+  let m=localMonthKey(), tx=monthTx(m);
+  let inc=tx.filter(x=>x.type==='income').reduce((a,x)=>a+Number(x.amount||0),0);
+  let exp=tx.filter(x=>x.type==='expense').reduce((a,x)=>a+Number(x.amount||0),0);
+  let net=inc-exp, rate=inc?Math.round(net/inc*100):0;
+  document.getElementById('income').textContent=money(inc);document.getElementById('expenses').textContent=money(exp);document.getElementById('net').textContent=money(net);document.getElementById('savingRate').textContent=`${rate}%`;
+  document.getElementById('monthLabel').textContent=monthLabel(m);
+
+  let cats=db.categories.filter(c=>c.type==='expense').map(c=>({...c,total:tx.filter(x=>x.type==='expense'&&x.categoryId===c.id).reduce((a,x)=>a+Number(x.amount||0),0)})).filter(c=>c.total).sort((a,b)=>b.total-a.total);
   let max=cats[0]?.total||1;
-  document.getElementById('categoryList').innerHTML=cats.length?cats.slice(0,6).map(c=>`<div class="category"><div class="cat-row"><span>${escapeHtml(c.name)}</span><b>${money(c.total)}</b></div><div class="bar"><i style="width:${c.total/max*100}%"></i></div></div>`).join(''):'<div class="empty">No expenses this month yet.</div>';
+  document.getElementById('categoryList').innerHTML=cats.length?cats.slice(0,7).map(c=>`<div class="category"><div class="cat-row"><span>${escapeHtml(c.name)}</span><b>${money(c.total)}</b></div><div class="bar"><i style="width:${Math.max(4,c.total/max*100)}%"></i></div></div>`).join(''):'<div class="empty">No expenses this month yet.</div>';
+
+  let maxCompare=Math.max(inc,exp,1);
+  document.getElementById('incomeExpenseChart').innerHTML=`<div class="compare-row"><div><span>Income</span><b>${money(inc)}</b></div><div class="compare-track"><i class="income-fill" style="width:${inc/maxCompare*100}%"></i></div></div><div class="compare-row"><div><span>Expenses</span><b>${money(exp)}</b></div><div class="compare-track"><i class="expense-fill" style="width:${exp/maxCompare*100}%"></i></div></div><div class="compare-net ${net>=0?'positive':'negative'}">${net>=0?'You are saving':'You are spending more than income'} · ${money(Math.abs(net))}</div>`;
+
+  let months=[]; let base=new Date(); base.setDate(1); for(let i=5;i>=0;i--){let d=new Date(base.getFullYear(),base.getMonth()-i,1);months.push(localMonthKey(d));}
+  let vals=months.map(k=>({key:k,label:new Date(Number(k.slice(0,4)),Number(k.slice(5))-1,1).toLocaleDateString('en-IN',{month:'short'}),value:monthTx(k).filter(x=>x.type==='expense').reduce((a,x)=>a+Number(x.amount||0),0)}));
+  let trendMax=Math.max(...vals.map(v=>v.value),1);
+  document.getElementById('trendChart').innerHTML=`<div class="trend-bars">${vals.map(v=>`<div class="trend-col"><div class="trend-value">${v.value?money(v.value).replace('₹','₹'):''}</div><div class="trend-track"><i style="height:${v.value?Math.max(6,v.value/trendMax*100):0}%"></i></div><span>${v.label}</span></div>`).join('')}</div>`;
+
+  let nonCards=db.accounts.filter(a=>a.type!=='Credit Card');
+  let cash=nonCards.reduce((a,x)=>a+accountBalance(x),0);
   let cards=db.accounts.filter(a=>a.type==='Credit Card');
+  let outstanding=cards.reduce((a,x)=>a+cardOutstanding(x),0);
+  document.getElementById('positionSummary').innerHTML=`<div><span>Available cash</span><b>${money(cash)}</b></div><div><span>Card outstanding</span><b class="${outstanding?'red':'green'}">${money(outstanding)}</b></div><div><span>Net liquid position</span><b>${money(cash-outstanding)}</b></div>`;
+
+  let top=[...tx].filter(x=>x.type==='expense').sort((a,b)=>Number(b.amount)-Number(a.amount)).slice(0,5);
+  document.getElementById('topExpenses').innerHTML=top.length?top.map(x=>`<div class="top-expense"><div><b>${escapeHtml(x.merchant||x.description||'Expense')}</b><span>${escapeHtml(db.categories.find(c=>c.id===x.categoryId)?.name||'Other')} · ${fmtDate(x.date)}</span></div><strong>${money(x.amount)}</strong></div>`).join(''):'<div class="empty">No expenses this month yet.</div>';
+
   document.getElementById('cards').innerHTML=cards.length?cards.map(c=>`<div class="card" role="button" tabindex="0" onclick="openAccountDetails('${c.id}')" onkeydown="if(event.key==='Enter')openAccountDetails('${c.id}')"><div class="card-top"><b>${escapeHtml(c.name)}</b><span class="money">${money(cardOutstanding(c))}</span></div><div class="muted">Due ${c.dueDay||'—'}th · Limit ${money(c.limit||0)}</div></div>`).join(''):'<div class="empty">No credit cards added.</div>';
   let recent=[...tx].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,5);document.getElementById('recent').innerHTML=recent.length?recent.map(txHtml).join(''):'<div class="empty">Add your first transaction with +</div>'
 }
