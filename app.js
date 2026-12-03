@@ -1,6 +1,7 @@
 const KEY='fintrack-v1-data';
 const defaults={accounts:[{id:'a1',name:'HDFC Savings',type:'Bank',balance:0},{id:'a2',name:'Cash',type:'Cash',balance:0},{id:'a3',name:'HDFC Regalia',type:'Credit Card',balance:0,limit:200000,statementDay:15,dueDay:5}],categories:[{id:'c1',name:'Salary',type:'income'},{id:'c2',name:'Dining',type:'expense'},{id:'c3',name:'Groceries',type:'expense'},{id:'c4',name:'Shopping',type:'expense'},{id:'c5',name:'Travel',type:'expense'},{id:'c6',name:'Transport',type:'expense'},{id:'c7',name:'Bills & Utilities',type:'expense'},{id:'c8',name:'Entertainment',type:'expense'},{id:'c9',name:'Investment',type:'expense'},{id:'c10',name:'Other',type:'expense'}],transactions:[]};
 let db=JSON.parse(localStorage.getItem(KEY)||'null')||JSON.parse(JSON.stringify(defaults));
+db.merchantRules=Array.isArray(db.merchantRules)?db.merchantRules:[];
 let filter='all';
 function save(){localStorage.setItem(KEY,JSON.stringify(db));render()}
 function money(n){return new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:0}).format(n||0)}
@@ -112,8 +113,144 @@ function openCategories(){document.getElementById('modalContent').innerHTML=`<di
 function addCategory(){let name=document.getElementById('newCat').value.trim();if(!name)return;db.categories.push({id:crypto.randomUUID(),name,type:document.getElementById('newCatType').value});save();openCategories()}
 function closeModal(){document.getElementById('modal').classList.add('hidden')}
 function escapeHtml(s){return String(s||'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}
+let pendingImport=null;
+function normalizeMerchant(s){
+  return String(s||'').toLowerCase()
+    .replace(/upi\/[a-z0-9]+/gi,' ')
+    .replace(/ref(?:erence)?[\s:_-]*\d+/gi,' ')
+    .replace(/txn(?:\s*id)?[\s:_-]*[a-z0-9-]+/gi,' ')
+    .replace(/[^a-z0-9]+/g,' ')
+    .trim()
+    .replace(/\s+/g,' ')
+    .slice(0,80);
+}
+function merchantKey(s){return normalizeMerchant(s).replace(/\b\d+\b/g,'').replace(/\s+/g,' ').trim()}
+function parseAmount(v){
+  if(v===null||v===undefined||v==='') return 0;
+  if(typeof v==='number') return Math.abs(v);
+  let s=String(v).trim().replace(/₹|INR|Rs\.?/gi,'').replace(/,/g,'');
+  let n=Number(s.replace(/[^0-9.-]/g,''));
+  return Number.isFinite(n)?Math.abs(n):0;
+}
+function parseStatementDate(v){
+  if(typeof v==='number' && XLSX?.SSF){
+    let d=XLSX.SSF.parse_date_code(v); if(d?.y&&d?.m&&d?.d) return `${d.y}-${String(d.m).padStart(2,'0')}-${String(d.d).padStart(2,'0')}`;
+  }
+  let s=String(v??'').trim(); if(!s)return '';
+  let d=new Date(s); if(!isNaN(d)) return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  let m=s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/); if(m){let day=+m[1],mon=+m[2],yr=+m[3];if(yr<100)yr+=2000;return `${yr}-${String(mon).padStart(2,'0')}-${String(day).padStart(2,'0')}`}
+  return '';
+}
+function textSimilarity(a,b){
+  let A=new Set(merchantKey(a).split(' ').filter(Boolean)), B=new Set(merchantKey(b).split(' ').filter(Boolean));
+  if(!A.size||!B.size)return 0;
+  let inter=[...A].filter(x=>B.has(x)).length, union=new Set([...A,...B]).size;
+  return union?inter/union:0;
+}
+function findMerchantRule(desc){
+  let key=merchantKey(desc); if(!key)return null;
+  let rules=Array.isArray(db.merchantRules)?db.merchantRules:[];
+  let exact=rules.find(r=>r.key===key); if(exact)return exact;
+  return rules.find(r=>r.key && (key.includes(r.key)||r.key.includes(key)))||null;
+}
+function importCategoryOptions(type, selected){
+  return db.categories.filter(c=>c.type===type).map(c=>`<option value="${c.id}" ${c.id===selected?'selected':''}>${escapeHtml(c.name)}</option>`).join('');
+}
+function importAccountOptions(selected){
+  return db.accounts.map(a=>`<option value="${a.id}" ${a.id===selected?'selected':''}>${escapeHtml(a.name)}</option>`).join('');
+}
+function renderImportReview(){
+  if(!pendingImport)return;
+  let {accountId,rows,headers}=pendingImport;
+  let already=rows.filter(r=>r.status==='already'), possible=rows.filter(r=>r.status==='possible'), fresh=rows.filter(r=>r.status==='new');
+  let rowHtml=(r,i)=>{
+    let disabled=r.status==='already';
+    let checked=r.status==='new'?'checked':'';
+    let rule=findMerchantRule(r.description); if(rule && r.categoryId===undefined)r.categoryId=rule.categoryId;
+    return `<div class="card import-row" data-index="${i}" style="margin-bottom:10px;${disabled?'opacity:.72':''}">
+      <div class="cat-row"><span><b>${escapeHtml(r.description||'Transaction')}</b><br><small class="muted">${escapeHtml(r.date)} · ${r.sourceLabel||''}</small></span><b>${money(r.amount)}</b></div>
+      <div class="meta muted" style="margin-top:5px">${r.status==='already'?'Already Recorded':r.status==='possible'?'Possible Duplicate':'New Transaction'}${r.matchReason?' · '+escapeHtml(r.matchReason):''}</div>
+      ${!disabled?`<div style="display:grid;gap:8px;margin-top:10px">
+        <label style="display:flex;align-items:center;gap:8px"><input class="import-check" type="checkbox" ${checked}> Add this transaction</label>
+        <label>Type<select class="import-type" onchange="changeImportType(${i},this.value)"><option value="expense" ${r.type==='expense'?'selected':''}>Expense</option><option value="income" ${r.type==='income'?'selected':''}>Income</option></select></label>
+        <label>Category<select class="import-cat">${importCategoryOptions(r.type,r.categoryId)}</select></label>
+        <label>Merchant / description<input class="import-desc" value="${escapeHtml(r.description||'')}"></label>
+      </div>`:''}
+    </div>`;
+  };
+  document.getElementById('importResult').innerHTML=`<div class="card"><h3 style="margin-top:0">Review statement</h3><p class="muted">${escapeHtml(headers.join(' · '))}</p><div class="cat-row"><span>Already Recorded</span><b>${already.length}</b></div><div class="cat-row"><span>New</span><b>${fresh.length}</b></div><div class="cat-row"><span>Possible Duplicates</span><b>${possible.length}</b></div></div>
+    <h3 style="margin:18px 0 8px">New transactions</h3>${fresh.length?fresh.map(rowHtml).join(''):'<div class="empty">No new transactions.</div>'}
+    ${possible.length?`<h3 style="margin:18px 0 8px">Possible duplicates — review carefully</h3>${possible.map(rowHtml).join('')}`:''}
+    ${already.length?`<h3 style="margin:18px 0 8px">Already recorded</h3>${already.map(rowHtml).join('')}`:''}
+    ${fresh.length||possible.length?`<button class="save" onclick="commitImport()">Add selected transactions</button>`:''}
+    <button class="save" style="background:#f3f4f6;color:#111827" onclick="cancelImportReview()">Cancel</button>`;
+}
+function changeImportType(i,type){
+  if(!pendingImport?.rows[i])return;
+  pendingImport.rows[i].type=type;
+  let r=pendingImport.rows[i];
+  let rule=findMerchantRule(r.description);
+  r.categoryId=rule?.categoryId || db.categories.find(c=>c.type===type)?.id;
+  renderImportReview();
+}
 async function importStatement(){
-  let f=document.getElementById('statementFile').files[0];if(!f)return alert('Choose an Excel or CSV file first.');let accountId=document.getElementById('importAccount').value;let data=await f.arrayBuffer();let wb=f.name.toLowerCase().endsWith('.csv')?XLSX.read(new Uint8Array(data),{type:'array'}):XLSX.read(data,{type:'array'});let rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{defval:''});if(!rows.length)return alert('No rows found.');let headers=Object.keys(rows[0]);let dateKey=headers.find(h=>/date/i.test(h)),descKey=headers.find(h=>/description|narration|merchant|details|particular/i.test(h)),debitKey=headers.find(h=>/debit|withdraw|dr/i.test(h)),creditKey=headers.find(h=>/credit|deposit|cr/i.test(h));if(!dateKey||!descKey)return alert('Could not identify Date and Description columns. Please use columns named Date and Description/Narration.');let added=0,dup=0;rows.forEach(r=>{let rawDebit=debitKey?String(r[debitKey]??''):'';let rawCredit=creditKey?String(r[creditKey]??''):'';let debit=Number(rawDebit.replace(/[^0-9.-]/g,''));let credit=Number(rawCredit.replace(/[^0-9.-]/g,''));let amount=debit||credit;if(!amount)return;let isCredit=!!credit&&!debit;let d=new Date(r[dateKey]);if(isNaN(d))return;let date=d.toISOString().slice(0,10);let desc=String(r[descKey]);let normalized=desc.toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,50);let exists=db.transactions.some(x=>x.accountId===accountId&&x.date===date&&Math.abs(x.amount-amount)<0.01&&String(x.description||'').toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,50)===normalized);if(exists){dup++;return}let type=isCredit?'income':'expense';let cat=type==='income'?db.categories.find(c=>c.name==='Salary')?.id:db.categories.find(c=>c.name==='Other')?.id;db.transactions.push({id:crypto.randomUUID(),date,amount,type,accountId,merchant:desc,description:desc,categoryId:cat,source:'bank_import',reconciled:true});added++});save();document.getElementById('importResult').innerHTML=`<div class="card"><b>Import complete</b><p class="muted">${added} new transactions added · ${dup} exact matches skipped.</p></div>`}
+  let f=document.getElementById('statementFile')?.files?.[0];
+  if(!f)return alert('Choose an Excel or CSV statement first.');
+  let accountId=document.getElementById('importAccount')?.value;
+  try{
+    let data=await f.arrayBuffer();
+    let wb=f.name.toLowerCase().endsWith('.csv')?XLSX.read(new Uint8Array(data),{type:'array'}):XLSX.read(data,{type:'array'});
+    let sheet=wb.Sheets[wb.SheetNames[0]];
+    let rows=XLSX.utils.sheet_to_json(sheet,{defval:'',raw:true});
+    if(!rows.length)return alert('No transactions found in the first sheet.');
+    let headers=Object.keys(rows[0]);
+    let dateKey=headers.find(h=>/date|value date|transaction date/i.test(h));
+    let descKey=headers.find(h=>/description|narration|merchant|details|particular|remarks|transaction details/i.test(h));
+    let debitKey=headers.find(h=>/debit|withdraw|withdrawal|dr\b|debit amount/i.test(h));
+    let creditKey=headers.find(h=>/credit|deposit|cr\b|credit amount/i.test(h));
+    let amountKey=headers.find(h=>/^amount$|transaction amount|value/i.test(h));
+    if(!dateKey||!descKey)return alert('I could not identify the Date and Description/Narration columns. Rename them clearly and try again.');
+    if(!debitKey&&!creditKey&&!amountKey)return alert('I could not identify an Amount column or Debit/Credit columns.');
+    let existing=db.transactions||[];
+    let out=[];
+    rows.forEach((r,idx)=>{
+      let debit=debitKey?parseAmount(r[debitKey]):0, credit=creditKey?parseAmount(r[creditKey]):0;
+      let amount=debit||credit||parseAmount(amountKey?r[amountKey]:''); if(!amount)return;
+      let date=parseStatementDate(r[dateKey]); if(!date)return;
+      let description=String(r[descKey]??'').trim(); if(!description)return;
+      let type=credit&&!debit?'income':'expense';
+      let rule=findMerchantRule(description);
+      let categoryId=rule?.categoryId || db.categories.find(c=>c.type===type)?.id;
+      let exact=existing.find(x=>x.accountId===accountId && x.date===date && Math.abs(Number(x.amount)-amount)<0.01 && x.type===type && textSimilarity(x.merchant||x.description,description)>=0.85);
+      let amountDate=existing.find(x=>x.accountId===accountId && x.date===date && Math.abs(Number(x.amount)-amount)<0.01 && x.type===type);
+      let status=exact?'already':amountDate?'possible':'new';
+      out.push({rowIndex:idx,date,amount,description,type,categoryId,status,matchReason:exact?'Date + amount + merchant match':amountDate?'Date + amount match':'',sourceLabel:debit?'Debit':credit?'Credit':'Amount'});
+    });
+    pendingImport={accountId,rows:out,headers};
+    renderImportReview();
+  }catch(e){console.error(e);alert('I could not read this statement. Please check that it is a valid XLSX or CSV file.');}
+}
+function commitImport(){
+  if(!pendingImport)return;
+  let cards=[...document.querySelectorAll('#importResult .import-row')];
+  let added=0, skipped=0;
+  cards.forEach(card=>{
+    let i=Number(card.dataset.index),r=pendingImport.rows[i]; if(!r||r.status==='already')return;
+    let check=card.querySelector('.import-check'); if(!check?.checked){skipped++;return;}
+    let type=card.querySelector('.import-type')?.value||r.type;
+    let cat=card.querySelector('.import-cat')?.value;
+    let desc=card.querySelector('.import-desc')?.value.trim()||r.description;
+    let tx={id:crypto.randomUUID(),date:r.date,amount:r.amount,type,accountId:pendingImport.accountId,merchant:desc,description:desc,categoryId:cat,source:'statement_import',reconciled:false};
+    db.transactions.push(tx); added++;
+    let key=merchantKey(desc); if(key&&cat){db.merchantRules=db.merchantRules||[];let existing=db.merchantRules.find(x=>x.key===key);if(existing)existing.categoryId=cat;else db.merchantRules.push({key,merchant:desc,categoryId:cat});}
+  });
+  save();
+  let total=pendingImport.rows.length,already=pendingImport.rows.filter(r=>r.status==='already').length,possible=pendingImport.rows.filter(r=>r.status==='possible').length;
+  pendingImport=null;
+  document.getElementById('importResult').innerHTML=`<div class="card"><b>Import complete</b><p class="muted">${added} transactions added · ${already} already recorded · ${possible} possible duplicates left unadded · ${skipped} unchecked.</p><p class="muted">Merchant/category choices have been remembered for future imports.</p></div>`;
+}
+function cancelImportReview(){pendingImport=null;document.getElementById('importResult').innerHTML='<div class="empty">Import cancelled. No transactions were changed.</div>'}
+
 function exportData(){let rows=db.transactions.map(x=>({Date:x.date,Description:x.description||x.merchant,Amount:x.amount,Type:x.type,Account:x.type==='transfer'?`${db.accounts.find(a=>a.id===x.fromAccountId)?.name||''} → ${db.accounts.find(a=>a.id===x.toAccountId)?.name||''}`:db.accounts.find(a=>a.id===x.accountId)?.name||'',Category:db.categories.find(c=>c.id===x.categoryId)?.name||'',Source:x.source}));let csv=[Object.keys(rows[0]||{Date:'',Description:'',Amount:'',Type:'',Account:'',Category:'',Source:''}).join(','),...rows.map(r=>Object.values(r).map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(','))].join('\n');download('FinTrack_Transactions.csv',csv,'text/csv')}
 function backupData(){download('FinTrack_Backup.json',JSON.stringify(db,null,2),'application/json')}
 function restoreData(e){let f=e.target.files[0];if(!f)return;let r=new FileReader();r.onload=()=>{try{db=JSON.parse(r.result);save();alert('Backup restored.')}catch{alert('Invalid backup file.')}};r.readAsText(f)}
