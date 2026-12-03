@@ -85,12 +85,14 @@ function openAdd(type){
 }
 function saveTx(type){
   let amount=Number(document.getElementById('fAmount').value);if(!amount)return alert('Enter an amount.');
-  let date=document.getElementById('fDate').value, merchant=document.getElementById('fMerchant').value;
+  let date=document.getElementById('fDate').value, merchant=document.getElementById('fMerchant').value.trim();
   if(type==='transfer'){
     let from=document.getElementById('fAccount').value,to=document.getElementById('fTo').value;if(from===to)return alert('Choose two different accounts.');
     db.transactions.push({id:crypto.randomUUID(),date,amount,type,fromAccountId:from,toAccountId:to,merchant,description:merchant,source:'manual',reconciled:false});
   }else{
-    db.transactions.push({id:crypto.randomUUID(),date,amount,type,accountId:document.getElementById('fAccount').value,merchant,description:merchant,categoryId:document.getElementById('fCat').value,source:'manual',reconciled:false});
+    let categoryId=document.getElementById('fCat').value;
+    db.transactions.push({id:crypto.randomUUID(),date,amount,type,accountId:document.getElementById('fAccount').value,merchant,description:merchant,categoryId,source:'manual',reconciled:false});
+    rememberMerchantRule(merchant,categoryId);
   }
   save();closeModal()
 }
@@ -125,6 +127,33 @@ function normalizeMerchant(s){
     .slice(0,80);
 }
 function merchantKey(s){return normalizeMerchant(s).replace(/\b\d+\b/g,'').replace(/\s+/g,' ').trim()}
+const builtInMerchantRules=[
+  {match:/\bswiggy\b/i,category:'Dining'},
+  {match:/\bzomato\b/i,category:'Dining'},
+  {match:/\bamazon\b/i,category:'Shopping'},
+  {match:/\bflipkart\b/i,category:'Shopping'},
+  {match:/\bmyntra\b/i,category:'Shopping'},
+  {match:/\bnykaa\b/i,category:'Shopping'},
+  {match:/\buber\b/i,category:'Transport'},
+  {match:/\bola\b/i,category:'Transport'},
+  {match:/\brapido\b/i,category:'Transport'},
+  {match:/\bhpcl\b|\bindian oil\b|\biocl\b|\bbpcl\b|\breliance petroleum\b/i,category:'Transport'},
+  {match:/\bnetflix\b|\bspotify\b|\bprime video\b|\bhotstar\b/i,category:'Entertainment'},
+  {match:/\bblinkit\b|\bzepto\b|\bbigbasket\b|\bgrofers\b/i,category:'Groceries'}
+];
+function builtInMerchantRule(desc){
+  let text=String(desc||'');
+  let hit=builtInMerchantRules.find(r=>r.match.test(text));
+  if(!hit)return null;
+  let category=db.categories.find(c=>c.type==='expense'&&c.name.toLowerCase()===hit.category.toLowerCase());
+  return category?{categoryId:category.id,source:'built-in'}:null;
+}
+function rememberMerchantRule(desc,categoryId){
+  let key=merchantKey(desc);if(!key||!categoryId)return;
+  db.merchantRules=db.merchantRules||[];
+  let existing=db.merchantRules.find(x=>x.key===key);
+  if(existing)existing.categoryId=categoryId;else db.merchantRules.push({key,merchant:desc,categoryId});
+}
 function parseAmount(v){
   if(v===null||v===undefined||v==='') return 0;
   if(typeof v==='number') return Math.abs(v);
@@ -151,7 +180,8 @@ function findMerchantRule(desc){
   let key=merchantKey(desc); if(!key)return null;
   let rules=Array.isArray(db.merchantRules)?db.merchantRules:[];
   let exact=rules.find(r=>r.key===key); if(exact)return exact;
-  return rules.find(r=>r.key && (key.includes(r.key)||r.key.includes(key)))||null;
+  let learned=rules.find(r=>r.key && (key.includes(r.key)||r.key.includes(key))); if(learned)return learned;
+  return builtInMerchantRule(desc);
 }
 function importCategoryOptions(type, selected){
   return db.categories.filter(c=>c.type===type).map(c=>`<option value="${c.id}" ${c.id===selected?'selected':''}>${escapeHtml(c.name)}</option>`).join('');
@@ -242,7 +272,7 @@ function commitImport(){
     let desc=card.querySelector('.import-desc')?.value.trim()||r.description;
     let tx={id:crypto.randomUUID(),date:r.date,amount:r.amount,type,accountId:pendingImport.accountId,merchant:desc,description:desc,categoryId:cat,source:'statement_import',reconciled:false};
     db.transactions.push(tx); added++;
-    let key=merchantKey(desc); if(key&&cat){db.merchantRules=db.merchantRules||[];let existing=db.merchantRules.find(x=>x.key===key);if(existing)existing.categoryId=cat;else db.merchantRules.push({key,merchant:desc,categoryId:cat});}
+    rememberMerchantRule(desc,cat);
   });
   save();
   let total=pendingImport.rows.length,already=pendingImport.rows.filter(r=>r.status==='already').length,possible=pendingImport.rows.filter(r=>r.status==='possible').length;
